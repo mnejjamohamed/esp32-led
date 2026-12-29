@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 LED · BLE Controller</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --border: #2a2f3a; --text: #e6e8ee; --muted: #8a90a0;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --info: #3b82f6; --accent: #8b5cf6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .muted { color: var(--muted); font-size: .9rem; margin: 6px 0 0; word-break: break-all; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-size: .8rem; border: 1px solid var(--border); background: #11141a; color: var(--muted);
+  }
+  .badge::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .badge.ok { color: var(--ok); }
+  .badge.warn { color: var(--warn); }
+  .badge.err { color: var(--err); }
+  .badge.info { color: var(--info); }
+
+  button {
+    font: inherit; padding: 10px 16px; border-radius: 10px; cursor: pointer;
+    border: 1px solid var(--border); background: #222733; color: var(--text);
+  }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  button.on { background: var(--ok); border-color: transparent; color: #052e16; }
+  button.off { background: #374151; border-color: transparent; }
+  button.big { flex: 1; padding: 18px; font-size: 1.05rem; font-weight: 600; }
+  button.small { padding: 4px 10px; font-size: .85rem; }
+
+  input[type="range"] { width: 100%; margin-top: 10px; accent-color: var(--accent); }
+  input[type="range"]:disabled { opacity: .4; }
+
+  .banner {
+    display: none; padding: 10px 14px; border-radius: 10px; border-left: 4px solid var(--err);
+    background: #2a1517; font-size: .92rem; white-space: pre-wrap;
+  }
+  .banner.show { display: block; }
+
+  #log {
+    font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; background: #0b0d11;
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+    height: 280px; overflow: auto; margin-top: 10px;
+  }
+  #log div { white-space: pre-wrap; word-break: break-word; }
+  .log-ok { color: var(--ok); }
+  .log-warn { color: var(--warn); }
+  .log-err { color: var(--err); }
+  .log-tx { color: #c4b5fd; }
+  .log-info { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+  <header class="card">
+    <h1>ESP32 LED Controller</h1>
+    <p class="muted">Web Bluetooth · Nordic UART Service · device name "ESP32-LED"</p>
+    <div class="row" style="margin-top:12px">
+      <span id="badgeSecure" class="badge">Checking secure context…</span>
+      <span id="badgeBt" class="badge">Checking Web Bluetooth…</span>
+      <span id="badgeConn" class="badge">Not connected</span>
+      <span id="badgeLed" class="badge">LED unknown</span>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="alert"></div>
+
+  <section class="card">
+    <div class="row">
+      <button id="connectBtn" class="primary" disabled>Scan &amp; connect</button>
+      <button id="reconnectBtn" disabled>Reconnect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+    </div>
+    <p id="deviceInfo" class="muted">No device selected.</p>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <button id="onBtn" class="big on" disabled>LED ON</button>
+      <button id="offBtn" class="big off" disabled>LED OFF</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <strong>Brightness</strong>
+      <span id="briVal" class="muted" style="margin:0">—</span>
+    </div>
+    <input id="bri" type="range" min="0" max="255" value="255" disabled>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <strong>Debug log</strong>
+      <button id="clearBtn" class="small">Clear</button>
+    </div>
+    <div id="log" role="log" aria-live="polite"></div>
+  </section>
+
+</main>
+
+<!-- Boot script: separate block so its error handler survives even if the main script fails to parse -->
+<script>
+  window.__bootOk = false;
+  function showFatal(msg) {
+    var b = document.getElementById('banner');
+    if (b) { b.textContent = msg; b.classList.add('show'); }
+    console.error(msg);
+  }
+  window.addEventListener('error', function (e) {
+    showFatal('Script error: ' + e.message + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    showFatal('Unhandled promise error: ' + (e.reason && e.reason.message || e.reason));
+  });
+</script>
+
+<script>
+(() => {
+  'use strict';
+  window.__bootOk = true;
+
+  // ---- Configuration (must match the ESP32 firmware) ----
+  const DEVICE_NAME  = 'ESP32-LED';
+  const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e'; // Nordic UART Service
+  const RX_UUID      = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // Writable RX characteristic
+
+  // ---- Environment checks ----
+  const SECURE   = window.isSecureContext;
+  const HAS_BT   = !!navigator.bluetooth;
+  const IS_BRAVE = !!navigator.brave;
+  const IS_FILE  = location.protocol === 'file:';
+
+  // ---- DOM ----
+  const $ = id => document.getElementById(id);
+  const els = {
+    log: $('log'), banner: $('banner'), deviceInfo: $('deviceInfo'),
+    badgeSecure: $('badgeSecure'), badgeBt: $('badgeBt'),
+    badgeConn: $('badgeConn'), badgeLed: $('badgeLed'),
+    connectBtn: $('connectBtn'), reconnectBtn: $('reconnectBtn'), disconnectBtn: $('disconnectBtn'),
+    onBtn: $('onBtn'), offBtn: $('offBtn'), clearBtn: $('clearBtn'),
+    bri: $('bri'), briVal: $('briVal'),
+  };
+
+  // ---- State ----
+  const state = {
+    device: null,
+    rx: null,
+    connecting: false,
+    intentionalDisconnect: false,
+    ledOn: null,
+    writeChain: Promise.resolve(),
+  };
+  let retryTimer = null;
+
+  const CONN_STATES = {
+    idle:         { text: 'Not connected', cls: '' },
+    scanning:     { text: 'Scanning…',     cls: 'info' },
+    connecting:   { text: 'Connecting…',   cls: 'warn' },
+    connected:    { text: 'Connected',     cls: 'ok' },
+    disconnected: { text: 'Disconnected',  cls: 'err' },
+  };
+
+  // ---- Logging & UI helpers ----
+  function timestamp() {
+    return new Date().toISOString().slice(11, 23);
+  }
+
+  function log(msg, level = 'info') {
+    const line = document.createElement('div');
+    line.className = `log-${level}`;
+    line.textContent = `[${timestamp()}] ${msg}`;
+    els.log.appendChild(line);
+    els.log.scrollTop = els.log.scrollHeight;
+    (level === 'err' ? console.error : console.log)(msg);
+  }
+
+  function setBadge(el, text, cls = '') {
+    el.textContent = text;
+    el.className = `badge ${cls}`.trim();
+  }
+
+  function setConn(stateName) {
+    const s = CONN_STATES[stateName];
+    setBadge(els.badgeConn, s.text, s.cls);
+  }
+
+  function setLedBadge() {
+    if (state.ledOn === true)       setBadge(els.badgeLed, 'LED ON', 'ok');
+    else if (state.ledOn === false) setBadge(els.badgeLed, 'LED OFF');
+    else                            setBadge(els.badgeLed, 'LED unknown');
+  }
+
+  function showBanner(msg) {
+    els.banner.textContent = msg || '';
+    els.banner.classList.toggle('show', !!msg);
+  }
+
+  function isConnected() {
+    return !!(state.device && state.device.gatt && state.device.gatt.connected && state.rx);
+  }
+
+  function renderUi() {
+    const supported = SECURE && HAS_BT;
+    const connected = isConnected();
+
+    els.connectBtn.disabled    = !supported || state.connecting || connected;
+    els.connectBtn.textContent = connected ? 'Connected' : 'Scan & connect';
+    els.reconnectBtn.disabled  = !supported || state.connecting || connected || !state.device;
+    els.disconnectBtn.disabled = !connected;
+    els.onBtn.disabled         = !connected;
+    els.offBtn.disabled        = !connected;
+    els.bri.disabled           = !connected;
+    setLedBadge();
+  }
+
+  function describeError(err) {
+    const hints = {
+      NotFoundError:     'No device selected or none found',
+      SecurityError:     'Blocked: needs a secure context and a user click',
+      NetworkError:      'GATT connection failed (out of range, powered off, or busy)',
+      NotSupportedError: 'Operation not supported by the device or browser',
+      InvalidStateError: 'Invalid state (Bluetooth may be off or the device is busy)',
+      NotConnectedError: 'Not connected to the device',
+    };
+    const hint = hints[err.name];
+    return `${hint ? hint + ' — ' : ''}${err.name || 'Error'}: ${err.message || err}`;
+  }
+
+  // ---- Connection flow ----
+  async function scanAndConnect() {
+    if (!SECURE || !HAS_BT) return;
+    clearTimeout(retryTimer); retryTimer = null;
+    state.intentionalDisconnect = false;
+
+    setConn('scanning');
+    log('Requesting device (filter: name "ESP32-LED" or NUS service)…');
+
+    let device;
+    try {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ name: DEVICE_NAME }, { services: [SERVICE_UUID] }],
+        optionalServices: [SERVICE_UUID],
+      });
+    } catch (err) {
+      const hint = (err.name === 'NotFoundError' && IS_BRAVE)
+        ? ' Brave: check OS Bluetooth permission, that the ESP32 is advertising, and that it is not already connected in system Bluetooth settings.'
+        : '';
+      log(`Scan cancelled or failed: ${describeError(err)}.${hint}`, 'warn');
+      setConn(state.device ? 'disconnected' : 'idle');
+      renderUi();
+      return;
+    }
+
+    if (state.device && state.device !== device) {
+      state.device.removeEventListener('gattserverdisconnected', onDisconnected);
+    }
+    state.device = device;
+    device.removeEventListener('gattserverdisconnected', onDisconnected);
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+
+    els.deviceInfo.textContent = `${device.name || '(unnamed)'} · ${device.id}`;
+    log(`Selected "${device.name || 'unnamed'}" (id ${device.id}).`);
+    await connectGatt();
+  }
+
+  async function connectGatt() {
+    if (!state.device || state.connecting) return;
+    state.connecting = true;
+    setConn('connecting');
+    renderUi();
+
+    try {
+      log('Connecting to GATT server…');
+      const server = await state.device.gatt.connect();
+
+      log('GATT connected. Discovering Nordic UART service…');
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      const rx = await service.getCharacteristic(RX_UUID);
+
+      const p = rx.properties;
+      if (!p.write && !p.writeWithoutResponse) {
+        throw new Error('RX characteristic is not writable');
+      }
+
+      state.rx = rx;
+      log(`RX characteristic ready (write=${p.write}, writeWithoutResponse=${p.writeWithoutResponse}).`, 'ok');
+      setConn('connected');
+      showBanner('');
+    } catch (err) {
+      state.rx = null;
+      log(`Connect failed: ${describeError(err)}`, 'err');
+      try { if (state.device?.gatt?.connected) state.device.gatt.disconnect(); } catch (_) {}
+      setConn('disconnected');
+    } finally {
+      state.connecting = false;
+      renderUi();
+    }
+  }
+
+  function userDisconnect() {
+    clearTimeout(retryTimer); retryTimer = null;
+    state.intentionalDisconnect = true;
+    log('Disconnecting (user request)…');
+    if (state.device?.gatt?.connected) state.device.gatt.disconnect();
+  }
+
+  async function manualReconnect() {
+    clearTimeout(retryTimer); retryTimer = null;
+    if (!state.device) return;
+    state.intentionalDisconnect = false;
+    log('Manual reconnect requested.');
+    await connectGatt();
+  }
+
+  // ---- Disconnect handling ----
+  function onDisconnected(event) {
+    const dev = event.target;
+    state.rx = null;
+    setConn('disconnected');
+
+    if (state.intentionalDisconnect) {
+      log('Disconnected.');
+      state.device = null;
+      els.deviceInfo.textContent = 'No device selected.';
+      renderUi();
+      return;
+    }
+
+    log(`Connection to "${dev.name || 'device'}" lost unexpectedly.`, 'warn');
+    renderUi();
+    scheduleAutoReconnect(1);
+  }
+
+  function scheduleAutoReconnect(attempt) {
+    const MAX_ATTEMPTS = 3;
+    if (attempt > MAX_ATTEMPTS) {
+      log('Auto-reconnect gave up. Press Reconnect or scan again.', 'warn');
+      showBanner('Connection lost. Press Reconnect, or scan again to pick the device.');
+      return;
+    }
+    const delay = 1000 * 2 ** (attempt - 1);
+    log(`Auto-reconnect attempt ${attempt}/${MAX_ATTEMPTS} in ${delay} ms…`);
+    retryTimer = setTimeout(async () => {
+      retryTimer = null;
+      if (!state.device || state.intentionalDisconnect) return;
+      await connectGatt();
+      if (!isConnected()) scheduleAutoReconnect(attempt + 1);
+    }, delay);
+  }
+
+  // ---- Writes (serialized queue, response-first with fallback) ----
+  async function writePayload(text) {
+    if (!isConnected()) throw Object.assign(new Error('not connected'), { name: 'NotConnectedError' });
+
+    const data = new TextEncoder().encode(text);
+    const p = state.rx.properties;
+    const modes = [];
+    if (p.write) modes.push('response');
+    if (p.writeWithoutResponse) modes.push('no-response');
+
+    let lastErr = null;
+    for (const mode of modes) {
+      try {
+        if (mode === 'response') {
+          await state.rx.writeValueWithResponse(data);
+        } else {
+          await state.rx.writeValueWithoutResponse(data);
+        }
+        const api = mode === 'response' ? 'writeValueWithResponse' : 'writeValueWithoutResponse';
+        log(`TX "${text}" (${data.byteLength} B via ${api})`, 'tx');
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!isConnected()) break;
+        log(`${mode} write failed (${err.name}); trying fallback…`, 'warn');
+      }
+    }
+    throw lastErr || new Error('No supported write mode');
+  }
+
+  function send(cmd) {
+    if (!isConnected()) {
+      log(`Cannot send "${cmd}": not connected.`, 'warn');
+      return Promise.resolve(false);
+    }
+    const job = state.writeChain
+      .then(async () => {
+        await writePayload(cmd);
+        if (cmd === 'ON' || cmd === 'OFF') {
+          state.ledOn = cmd === 'ON';
+        } else if (cmd.startsWith('BRI:')) {
+          state.ledOn = Number(cmd.slice(4)) > 0;
+        }
+        renderUi();
+        return true;
+      })
+      .catch(err => {
+        log(`Write "${cmd}" failed: ${describeError(err)}`, 'err');
+        return false;
+      });
+    state.writeChain = job;
+    return job;
+  }
+
+  // ---- Brightness slider ----
+  const pct = v => Math.round((v / 255) * 100) + '%';
+
+  // ---- Init: environment checks ----
+  async function init() {
+    setBadge(els.badgeSecure, SECURE ? 'Secure context ✓' : 'Not secure ✗', SECURE ? 'ok' : 'err');
+    setBadge(els.badgeBt, HAS_BT ? 'Web Bluetooth ✓' : 'Web Bluetooth ✗', HAS_BT ? 'ok' : 'err');
+    els.briVal.textContent = pct(els.bri.value);
+    log(`Page loaded. URL: ${location.href}`);
+    log(`Secure context: ${SECURE}. Web Bluetooth: ${HAS_BT}. Brave: ${IS_BRAVE}.`);
+
+    if (IS_FILE) {
+      const msg = 'This page is open as a local file (file://). Web Bluetooth is unreliable here. Serve it over localhost: run "python3 -m http.server 8000" in the folder and open http://localhost:8000/esp32.html';
+      showBanner(msg);
+      log(msg, 'warn');
+    } else if (!SECURE) {
+      const msg = `Insecure context (${location.protocol}//${location.host}). Web Bluetooth requires https:// or localhost.`;
+      showBanner(msg);
+      log(msg, 'err');
+    } else if (!HAS_BT) {
+      const msg = IS_BRAVE
+        ? 'Web Bluetooth is unavailable in Brave. Check brave://flags for "Web Bluetooth", enable it, and restart Brave.'
+        : 'Web Bluetooth is not available in this browser. Use Chrome or Edge (Android/desktop), or Bluefy (iOS).';
+      showBanner(msg);
+      log(msg, 'err');
+    } else {
+      try {
+        const available = await navigator.bluetooth.getAvailability();
+        log(`Bluetooth adapter available: ${available}`, available ? 'ok' : 'warn');
+        if (!available) showBanner('No Bluetooth adapter detected, or Bluetooth is turned off.');
+        navigator.bluetooth.addEventListener?.('availabilitychanged', e => {
+          log(`Bluetooth availability changed: ${e.value}`, e.value ? 'ok' : 'warn');
+        });
+      } catch (err) {
+        log(`Could not query Bluetooth availability: ${describeError(err)}`, 'warn');
+      }
+    }
+
+    setConn('idle');
+    renderUi();
+  }
+
+  // ---- Wire up controls ----
+  els.connectBtn.addEventListener('click', scanAndConnect);
+  els.reconnectBtn.addEventListener('click', manualReconnect);
+  els.disconnectBtn.addEventListener('click', userDisconnect);
+  els.onBtn.addEventListener('click', () => send('ON'));
+  els.offBtn.addEventListener('click', () => send('OFF'));
+  els.clearBtn.addEventListener('click', () => { els.log.innerHTML = ''; log('Log cleared.'); });
+
+  // Update the label while dragging; send only on release to avoid flooding the BLE queue.
+  els.bri.addEventListener('input', () => { els.briVal.textContent = pct(els.bri.value); });
+  els.bri.addEventListener('change', () => { send(`BRI:${els.bri.value}`); });
+
+  init().catch(err => {
+    showBanner('Initialization error: ' + (err.message || err));
+    log('Initialization error: ' + (err.message || err), 'err');
+  });
+})();
+</script>
+</body>
+</html>
